@@ -2,4 +2,4 @@ version: 1.2
 workflows:
   - name: 01-GatherSampleEvidence
     subclass: WDL
-    primaryDescriptorPath: /wdl/GatherSampleEvidence.wdl
+    primaryDescriptorPath: /GatherSampleEvidence_AutoCRAM.wdl

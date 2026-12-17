@@ -117,10 +117,13 @@ workflow GatherSampleEvidence {
     String genomes_in_the_cloud_docker
     String cloud_sdk_docker
 
-    # Optional pilot policy. Decimal GB, CRAM only. Disable to keep original behavior.
-    Boolean auto_cram_resources = false
-    Float auto_medium_gb = 40.0
-    Float auto_large_gb = 60.0
+    # CRAM policy. Thresholds are binary GiB, not decimal GB.
+    Boolean auto_cram_resources = true
+    Boolean wham_high_memory = false
+    Float scramble_medium_gib = 45.0
+    Float scramble_large_gib = 55.0
+    # 8 GiB is a pilot value. Set to 16.0 for a more conservative middle tier.
+    Float scramble_middle_mem_gib = 8.0
 
     # Runtime configuration overrides
     RuntimeAttr? runtime_attr_localize_reads
@@ -146,125 +149,55 @@ workflow GatherSampleEvidence {
     File? NONE_FILE_
   }
 
-  # Resource estimates for a pilot, not measured requirements.
-  # Only enabled for filenames ending in .cram or .CRAM.
+  # Only the original Scramble Part1, Whamg and Manta calls use this policy.
+  # Explicit per-field Terra inputs take precedence. Disk sizing in LocalizeReads
+  # remains active independently, including when auto_cram_resources is false.
   Boolean auto_enabled = auto_cram_resources && (basename(bam_or_cram_file, ".cram") != basename(bam_or_cram_file) || basename(bam_or_cram_file, ".CRAM") != basename(bam_or_cram_file))
-  if (auto_enabled) {
-    Float cram_gb = size(bam_or_cram_file, "GB")
-    Int resource_tier = if cram_gb < auto_medium_gb then 0 else if cram_gb < auto_large_gb then 1 else 2
-    Float counts_mem_auto = select_first([mem_gb_for_collect_counts, if resource_tier == 0 then 8.0 else if resource_tier == 1 then 12.0 else 16.0])
+  Float cram_gib = if auto_enabled then size(bam_or_cram_file, "GiB") else 0.0
+  Float scramble_memory = if cram_gib < scramble_medium_gib then 3.0 else if cram_gib < scramble_large_gib then scramble_middle_mem_gib else 16.0
 
-    RuntimeAttr manta_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 8 else 12,
-      mem_gb: if resource_tier == 0 then 16.0 else if resource_tier == 1 then 32.0 else 48.0
-    }
-    RuntimeAttr manta_base = select_first([runtime_attr_manta, manta_policy])
-    RuntimeAttr manta_auto = object {
-      cpu_cores: select_first([manta_base.cpu_cores, manta_policy.cpu_cores]),
-      mem_gb: select_first([manta_base.mem_gb, manta_policy.mem_gb]),
-      disk_gb: manta_base.disk_gb,
-      boot_disk_gb: manta_base.boot_disk_gb,
-      preemptible_tries: manta_base.preemptible_tries,
-      max_retries: manta_base.max_retries
-    }
+  RuntimeAttr scramble_part1_defaults = object {
+    preemptible_tries: 0,
+    max_retries: 1,
+    mem_gb: scramble_memory
+  }
+  RuntimeAttr scramble_part1_base = select_first([runtime_attr_scramble_part1, scramble_part1_defaults])
+  RuntimeAttr scramble_part1_auto = object {
+    cpu_cores: scramble_part1_base.cpu_cores,
+    mem_gb: select_first([scramble_part1_base.mem_gb, scramble_part1_defaults.mem_gb]),
+    disk_gb: scramble_part1_base.disk_gb,
+    boot_disk_gb: scramble_part1_base.boot_disk_gb,
+    preemptible_tries: select_first([scramble_part1_base.preemptible_tries, scramble_part1_defaults.preemptible_tries]),
+    max_retries: select_first([scramble_part1_base.max_retries, scramble_part1_defaults.max_retries])
+  }
 
-    RuntimeAttr wham_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 8 else 12,
-      mem_gb: if resource_tier == 0 then 16.0 else if resource_tier == 1 then 32.0 else 48.0
-    }
-    RuntimeAttr wham_base = select_first([runtime_attr_wham, wham_policy])
-    RuntimeAttr wham_auto = object {
-      cpu_cores: select_first([wham_base.cpu_cores, wham_policy.cpu_cores]),
-      mem_gb: select_first([wham_base.mem_gb, wham_policy.mem_gb]),
-      disk_gb: wham_base.disk_gb,
-      boot_disk_gb: wham_base.boot_disk_gb,
-      preemptible_tries: wham_base.preemptible_tries,
-      max_retries: wham_base.max_retries
-    }
+  RuntimeAttr wham_defaults = object {
+    preemptible_tries: 0,
+    max_retries: 1,
+    mem_gb: if wham_high_memory then 32.0 else 5.5
+  }
+  RuntimeAttr wham_base = select_first([runtime_attr_wham, wham_defaults])
+  RuntimeAttr wham_auto = object {
+    cpu_cores: wham_base.cpu_cores,
+    mem_gb: select_first([wham_base.mem_gb, wham_defaults.mem_gb]),
+    disk_gb: wham_base.disk_gb,
+    boot_disk_gb: wham_base.boot_disk_gb,
+    preemptible_tries: select_first([wham_base.preemptible_tries, wham_defaults.preemptible_tries]),
+    max_retries: select_first([wham_base.max_retries, wham_defaults.max_retries])
+  }
 
-    RuntimeAttr pesr_policy = object {
-      cpu_cores: if resource_tier == 0 then 2 else if resource_tier == 1 then 2 else 2,
-      mem_gb: if resource_tier == 0 then 8.0 else if resource_tier == 1 then 12.0 else 16.0
-    }
-    RuntimeAttr pesr_base = select_first([runtime_attr_pesr, pesr_policy])
-    RuntimeAttr pesr_auto = object {
-      cpu_cores: select_first([pesr_base.cpu_cores, pesr_policy.cpu_cores]),
-      mem_gb: select_first([pesr_base.mem_gb, pesr_policy.mem_gb]),
-      disk_gb: pesr_base.disk_gb,
-      boot_disk_gb: pesr_base.boot_disk_gb,
-      preemptible_tries: pesr_base.preemptible_tries,
-      max_retries: pesr_base.max_retries
-    }
-
-    RuntimeAttr scramble_part1_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 4 else 8,
-      mem_gb: if resource_tier == 0 then 16.0 else if resource_tier == 1 then 20.0 else 32.0
-    }
-    RuntimeAttr scramble_part1_base = select_first([runtime_attr_scramble_part1, scramble_part1_policy])
-    RuntimeAttr scramble_part1_auto = object {
-      cpu_cores: select_first([scramble_part1_base.cpu_cores, scramble_part1_policy.cpu_cores]),
-      mem_gb: select_first([scramble_part1_base.mem_gb, scramble_part1_policy.mem_gb]),
-      disk_gb: scramble_part1_base.disk_gb,
-      boot_disk_gb: scramble_part1_base.boot_disk_gb,
-      preemptible_tries: scramble_part1_base.preemptible_tries,
-      max_retries: scramble_part1_base.max_retries
-    }
-
-    RuntimeAttr scramble_part2_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 4 else 8,
-      mem_gb: if resource_tier == 0 then 16.0 else if resource_tier == 1 then 20.0 else 32.0
-    }
-    RuntimeAttr scramble_part2_base = select_first([runtime_attr_scramble_part2, scramble_part2_policy])
-    RuntimeAttr scramble_part2_auto = object {
-      cpu_cores: select_first([scramble_part2_base.cpu_cores, scramble_part2_policy.cpu_cores]),
-      mem_gb: select_first([scramble_part2_base.mem_gb, scramble_part2_policy.mem_gb]),
-      disk_gb: scramble_part2_base.disk_gb,
-      boot_disk_gb: scramble_part2_base.boot_disk_gb,
-      preemptible_tries: scramble_part2_base.preemptible_tries,
-      max_retries: scramble_part2_base.max_retries
-    }
-
-    RuntimeAttr realign_soft_clips_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 6 else 8,
-      mem_gb: if resource_tier == 0 then 20.0 else if resource_tier == 1 then 24.0 else 32.0
-    }
-    RuntimeAttr realign_soft_clips_base = select_first([runtime_attr_realign_soft_clips, realign_soft_clips_policy])
-    RuntimeAttr realign_soft_clips_auto = object {
-      cpu_cores: select_first([realign_soft_clips_base.cpu_cores, realign_soft_clips_policy.cpu_cores]),
-      mem_gb: select_first([realign_soft_clips_base.mem_gb, realign_soft_clips_policy.mem_gb]),
-      disk_gb: realign_soft_clips_base.disk_gb,
-      boot_disk_gb: realign_soft_clips_base.boot_disk_gb,
-      preemptible_tries: realign_soft_clips_base.preemptible_tries,
-      max_retries: realign_soft_clips_base.max_retries
-    }
-
-    RuntimeAttr scramble_part1_realigned_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 4 else 8,
-      mem_gb: if resource_tier == 0 then 16.0 else if resource_tier == 1 then 20.0 else 32.0
-    }
-    RuntimeAttr scramble_part1_realigned_base = select_first([runtime_attr_scramble_part1_realigned, scramble_part1_realigned_policy])
-    RuntimeAttr scramble_part1_realigned_auto = object {
-      cpu_cores: select_first([scramble_part1_realigned_base.cpu_cores, scramble_part1_realigned_policy.cpu_cores]),
-      mem_gb: select_first([scramble_part1_realigned_base.mem_gb, scramble_part1_realigned_policy.mem_gb]),
-      disk_gb: scramble_part1_realigned_base.disk_gb,
-      boot_disk_gb: scramble_part1_realigned_base.boot_disk_gb,
-      preemptible_tries: scramble_part1_realigned_base.preemptible_tries,
-      max_retries: scramble_part1_realigned_base.max_retries
-    }
-
-    RuntimeAttr scramble_part2_realigned_policy = object {
-      cpu_cores: if resource_tier == 0 then 4 else if resource_tier == 1 then 4 else 8,
-      mem_gb: if resource_tier == 0 then 16.0 else if resource_tier == 1 then 20.0 else 32.0
-    }
-    RuntimeAttr scramble_part2_realigned_base = select_first([runtime_attr_scramble_part2_realigned, scramble_part2_realigned_policy])
-    RuntimeAttr scramble_part2_realigned_auto = object {
-      cpu_cores: select_first([scramble_part2_realigned_base.cpu_cores, scramble_part2_realigned_policy.cpu_cores]),
-      mem_gb: select_first([scramble_part2_realigned_base.mem_gb, scramble_part2_realigned_policy.mem_gb]),
-      disk_gb: scramble_part2_realigned_base.disk_gb,
-      boot_disk_gb: scramble_part2_realigned_base.boot_disk_gb,
-      preemptible_tries: scramble_part2_realigned_base.preemptible_tries,
-      max_retries: scramble_part2_realigned_base.max_retries
-    }
+  RuntimeAttr manta_defaults = object {
+    preemptible_tries: 0,
+    max_retries: 1
+  }
+  RuntimeAttr manta_base = select_first([runtime_attr_manta, manta_defaults])
+  RuntimeAttr manta_auto = object {
+    cpu_cores: manta_base.cpu_cores,
+    mem_gb: manta_base.mem_gb,
+    disk_gb: manta_base.disk_gb,
+    boot_disk_gb: manta_base.boot_disk_gb,
+    preemptible_tries: select_first([manta_base.preemptible_tries, manta_defaults.preemptible_tries]),
+    max_retries: select_first([manta_base.max_retries, manta_defaults.max_retries])
   }
 
   Boolean run_manta = defined(manta_docker)
@@ -301,7 +234,7 @@ workflow GatherSampleEvidence {
         ref_fasta_fai = reference_index,
         ref_fasta_dict = reference_dict,
         gatk_docker = gatk_docker,
-        mem_gb = if auto_enabled then counts_mem_auto else mem_gb_for_collect_counts,
+        mem_gb = mem_gb_for_collect_counts,
         disk_space_gb = disk_space_gb_for_collect_counts,
         disabled_read_filters = ["MappingQualityReadFilter"]
     }
@@ -337,7 +270,7 @@ workflow GatherSampleEvidence {
         primary_contigs_list = primary_contigs_list,
         preprocessed_intervals = preprocessed_intervals,
         gatk_docker = select_first([gatk_docker_pesr_override, gatk_docker]),
-        runtime_attr_override = if auto_enabled then pesr_auto else runtime_attr_pesr
+        runtime_attr_override = runtime_attr_pesr
     }
   }
 
@@ -413,7 +346,7 @@ workflow GatherSampleEvidence {
         scramble_docker = select_first([scramble_docker]),
         sv_pipeline_docker = sv_pipeline_docker,
         runtime_attr_scramble_part1 = if auto_enabled then scramble_part1_auto else runtime_attr_scramble_part1,
-        runtime_attr_scramble_part2 = if auto_enabled then scramble_part2_auto else runtime_attr_scramble_part2,
+        runtime_attr_scramble_part2 = runtime_attr_scramble_part2,
         runtime_attr_scramble_make_vcf = runtime_attr_scramble_make_vcf
     }
     if (is_dragen_3_7_8_) {
@@ -434,7 +367,7 @@ workflow GatherSampleEvidence {
           reference_bwa_pac = select_first([reference_bwa_pac]),
           reference_bwa_sa = select_first([reference_bwa_sa]),
           sv_base_mini_docker = sv_base_mini_docker,
-          runtime_attr_override = if auto_enabled then realign_soft_clips_auto else runtime_attr_realign_soft_clips
+          runtime_attr_override = runtime_attr_realign_soft_clips
       }
       call scramble.Scramble as ScrambleRealigned {
         input:
@@ -456,8 +389,8 @@ workflow GatherSampleEvidence {
           scramble_vcf_script = scramble_vcf_script,
           scramble_docker = select_first([scramble_docker]),
           sv_pipeline_docker = sv_pipeline_docker,
-          runtime_attr_scramble_part1 = if auto_enabled then scramble_part1_realigned_auto else runtime_attr_scramble_part1_realigned,
-          runtime_attr_scramble_part2 = if auto_enabled then scramble_part2_realigned_auto else runtime_attr_scramble_part2_realigned,
+          runtime_attr_scramble_part1 = runtime_attr_scramble_part1_realigned,
+          runtime_attr_scramble_part2 = runtime_attr_scramble_part2_realigned,
           runtime_attr_scramble_make_vcf = runtime_attr_scramble_make_vcf_realigned
       }
     }
@@ -539,19 +472,26 @@ task LocalizeReads {
     RuntimeAttr? runtime_attr_override
   }
 
-  Float input_size = if move_files then size(reads_path, "GB") * 2 else size(reads_path, "GB")
+  # Copy mode stores both the staged input and its copy.
+  Float reads_size_gb = size(reads_path, "GB") + size(reads_index, "GB")
+  Float input_size = if move_files then reads_size_gb else 2.0 * reads_size_gb
+  Int required_disk_gb = ceil(50.0 + input_size)
   RuntimeAttr runtime_default = object {
                                   mem_gb: 3.75,
-                                  disk_gb: ceil(50.0 + input_size),
+                                  disk_gb: 200,
                                   cpu_cores: 2,
-                                  preemptible_tries: 3,
+                                  preemptible_tries: 0,
                                   max_retries: 1,
                                   boot_disk_gb: 10
                                 }
   RuntimeAttr runtime_override = select_first([runtime_attr_override, runtime_default])
+  # A larger user request is respected. A smaller one cannot undercut the floor.
+  Int requested_disk_gb = select_first([runtime_override.disk_gb, 200])
+  Int floor_disk_gb = if requested_disk_gb > 200 then requested_disk_gb else 200
+  Int localize_disk_gb = if required_disk_gb > floor_disk_gb then required_disk_gb else floor_disk_gb
   runtime {
     memory: "~{select_first([runtime_override.mem_gb, runtime_default.mem_gb])} GB"
-    disks: "local-disk ~{select_first([runtime_override.disk_gb, runtime_default.disk_gb])} HDD"
+    disks: "local-disk ~{localize_disk_gb} HDD"
     cpu: select_first([runtime_override.cpu_cores, runtime_default.cpu_cores])
     preemptible: select_first([runtime_override.preemptible_tries, runtime_default.preemptible_tries])
     maxRetries: select_first([runtime_override.max_retries, runtime_default.max_retries])
@@ -559,7 +499,6 @@ task LocalizeReads {
     bootDiskSizeGb: select_first([runtime_override.boot_disk_gb, runtime_default.boot_disk_gb])
   }
 
-  Int disk_size = ceil(50 + size(reads_path, "GB"))
 
   command {
     set -exuo pipefail
@@ -724,4 +663,3 @@ task RealignSoftClippedReads {
     samtools index -@${N_CORES} ~{sample_id}.realign_soft_clipped_reads.bam
   >>>
 }
-
